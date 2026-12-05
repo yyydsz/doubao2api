@@ -14,8 +14,9 @@ import (
 
 // Key 上游凭据。
 type Key struct {
-	Name string `json:"name"`
-	Key  string `json:"key"`
+	Name     string `json:"name"`
+	Key      string `json:"key"`
+	Priority int    `json:"priority,omitempty"` // 越小越优先，默认 10
 }
 
 // Options 池参数。
@@ -45,10 +46,21 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+type coolKind uint8
+
+const (
+	coolNone coolKind = iota
+	coolOverload
+	coolRateLimit
+	coolQuota
+)
+
 type Handle struct {
 	name      string
 	key       string
+	priority  int
 	coolUntil time.Time
+	coolKind  coolKind
 	lastUsed  time.Time
 	fails     int
 	disabled  bool
@@ -90,7 +102,11 @@ func (p *Pool) Add(k Key) {
 	if _, ok := p.byName[k.Name]; ok {
 		return
 	}
-	e := &Handle{name: k.Name, key: k.Key}
+	prio := k.Priority
+	if prio <= 0 {
+		prio = 10
+	}
+	e := &Handle{name: k.Name, key: k.Key, priority: prio}
 	p.items = append(p.items, e)
 	p.byName[k.Name] = e
 }
@@ -107,6 +123,18 @@ func (p *Pool) Remove(name string) {
 		}
 	}
 	p.items = out
+}
+
+// SetPriority 动态更新某账号的调度优先级（越小越优先，<=0 归为 10）。
+func (p *Pool) SetPriority(name string, prio int) {
+	if prio <= 0 {
+		prio = 10
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byName[name]; ok {
+		e.priority = prio
+	}
 }
 
 // Len 返回 key 总数。
@@ -152,9 +180,38 @@ func (p *Pool) Pick(tried map[string]bool, large bool) *Handle {
 		cands = append(cands, cand{e: e, idle: idle})
 	}
 	if len(cands) == 0 {
-		return nil
+		// 兜底保护：若全池其余账号均已停用、限流或额度耗尽，仅剩因偶发 5xx/网络波动短冷却的账号，
+		// 允许立即降级放行（仍严格跳过 disabled / coolQuota / coolRateLimit / tried），
+		// 避免单号偶发 502 导致紧接着的重试直接报「所有豆包账号均不可用」。
+		for _, e := range p.items {
+			if e.disabled || (tried != nil && tried[e.name]) {
+				continue
+			}
+			if now.Before(e.coolUntil) && e.coolKind == coolOverload {
+				idle := now.Sub(e.lastUsed)
+				cands = append(cands, cand{e: e, idle: idle})
+			}
+		}
+		if len(cands) == 0 {
+			return nil
+		}
 	}
-	// 先按在途请求数过滤：只在当前最闲的一档里挑，避免并发都压到同一个账号
+	// 先按调度优先级过滤：数字越小优先级越高（例如 1 > 10 > 50），高优账号不可用时自动降级到下一档
+	minPrio := cands[0].e.priority
+	for _, c := range cands[1:] {
+		if c.e.priority < minPrio {
+			minPrio = c.e.priority
+		}
+	}
+	bestPrio := cands[:0]
+	for _, c := range cands {
+		if c.e.priority == minPrio {
+			bestPrio = append(bestPrio, c)
+		}
+	}
+	cands = bestPrio
+
+	// 再按在途请求数过滤：同优先级内只在当前最闲的一档里挑，避免并发都压到同一个账号
 	minIn := cands[0].e.inFlight
 	for _, c := range cands[1:] {
 		if c.e.inFlight < minIn {
@@ -250,6 +307,7 @@ func (p *Pool) Enable(name string) bool {
 	e.reason = ""
 	e.fails = 0
 	e.coolUntil = time.Time{}
+	e.coolKind = coolNone
 	return true
 }
 
@@ -259,6 +317,10 @@ func (p *Pool) NoteSuccess(name string) {
 	defer p.mu.Unlock()
 	if e, ok := p.byName[name]; ok {
 		e.fails = 0
+		if e.coolKind == coolOverload {
+			e.coolUntil = time.Time{}
+			e.coolKind = coolNone
+		}
 	}
 }
 
@@ -276,6 +338,26 @@ func (p *Pool) NoteRateLimit(name string, retryAfter time.Duration) {
 		d = retryAfter
 	}
 	e.coolUntil = time.Now().Add(d)
+	e.coolKind = coolRateLimit
+}
+
+// NoteQuotaExhausted 记录账号额度耗尽：按恢复时间冷却并记录原因，便于面板展示且支持人工一键恢复。
+func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byName[name]
+	if !ok {
+		return
+	}
+	e.fails++
+	if cooldown <= 0 {
+		cooldown = 6 * time.Hour
+	}
+	e.coolUntil = time.Now().Add(cooldown)
+	e.coolKind = coolQuota
+	if reason != "" {
+		e.reason = reason
+	}
 }
 
 // NoteOverload 记录 5xx/过载：短冷却。
@@ -288,6 +370,7 @@ func (p *Pool) NoteOverload(name string) {
 	}
 	e.fails++
 	e.coolUntil = time.Now().Add(p.opt.OverloadCooldown)
+	e.coolKind = coolOverload
 }
 
 // NoteAuthFailure 鉴权失败：直接停用，避免反复用坏 key。
@@ -368,6 +451,7 @@ type Stat struct {
 	Reason     string `json:"reason,omitempty"`
 	Fails      int    `json:"fails"`
 	InFlight   int    `json:"in_flight"`
+	Priority   int    `json:"priority"`
 }
 
 // Stats 返回全部 key 的状态。
@@ -377,7 +461,7 @@ func (p *Pool) Stats() []Stat {
 	now := time.Now()
 	out := make([]Stat, 0, len(p.items))
 	for _, e := range p.items {
-		s := Stat{Name: e.name, Disabled: e.disabled, Reason: e.reason, Fails: e.fails, InFlight: e.inFlight}
+		s := Stat{Name: e.name, Disabled: e.disabled, Reason: e.reason, Fails: e.fails, InFlight: e.inFlight, Priority: e.priority}
 		if now.Before(e.coolUntil) {
 			s.Cooling = true
 			s.CoolLeftMS = int64(e.coolUntil.Sub(now) / time.Millisecond)
