@@ -317,6 +317,27 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 	if calls := f.parseCallJSON(repaired); len(calls) > 0 {
 		return calls
 	}
+	// 双重转义兜底：上游把整段工具 JSON 又做了一层文本转义（典型：传输层加倍反斜杠，
+	// 出现 {\"name\":... 这种包裹），repairToolJSON 修不回来。剥一层 \" / \\ 再走修复链。
+	// 只在常规链全部失败后尝试，避免误伤已能正常解析的调用。
+	if stripped := unescapeLayer(s); stripped != s {
+		repaired2 := repairToolJSON(stripped)
+		for _, cand := range []string{stripped, repaired2} {
+			if calls := f.parseCallJSON(cand); len(calls) > 0 {
+				return calls
+			}
+		}
+		if sub := extractJSONEnvelope(repaired2); sub != "" && sub != repaired2 {
+			if calls := f.parseCallJSON(sub); len(calls) > 0 {
+				return calls
+			}
+		}
+		if balanced := balanceTrailingBraces(repaired2); balanced != repaired2 {
+			if calls := f.parseCallJSON(balanced); len(calls) > 0 {
+				return calls
+			}
+		}
+	}
 	// 容错截取：剥离标签内偶发的前后杂散文字，并尝试补全缺失的末尾闭合花括号
 	if sub := extractJSONEnvelope(repaired); sub != "" && sub != repaired {
 		if calls := f.parseCallJSON(sub); len(calls) > 0 {
@@ -456,6 +477,26 @@ func repairToolJSON(s string) string {
 				b.WriteByte(ch)
 			}
 		}
+	}
+	return b.String()
+}
+
+// unescapeLayer 剥掉一层文本转义包裹（\" → "、\\ → \），用于处理上游把整段
+// 工具 JSON 加倍转义的情况（如 {\"name\":...}，repairToolJSON 修不回来）。
+// 只在常规解析全部失败后作为兜底调用，避免误伤已能解析的调用。
+func unescapeLayer(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
 	}
 	return b.String()
 }

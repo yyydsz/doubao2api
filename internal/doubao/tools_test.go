@@ -124,6 +124,34 @@ func TestToolStreamFilterRepairsInvalidJSONEscapesAndNewlines(t *testing.T) {
 	}
 }
 
+// 回归：上游把整段工具 JSON 又转义一层（{\"name\":...}），arguments 里带非法转义 \ 与尾随逗号。
+// 常规 repairToolJSON 修不回来（\" 配对错位），此前 parsePayload 全链失败：
+// 标签原文泄漏进正文、调用丢失。unescapeLayer 剥一层后应恢复 get_weather(city=上海)。
+func TestToolStreamFilterUnwrapsDoubleEscapedBody(t *testing.T) {
+	tools := []ToolDef{{Name: "get_weather"}}
+	f := NewToolStreamFilter(tools, "call_")
+	raw := `{\"name\":\"get_weather\",\"arguments\":{\"city\":\"上海\",\"path\":\"C:\\ temp\"},}`
+	text := f.Feed("<doubao_tool_call>" + raw + "</doubao_tool_call>")
+	rem, calls := f.Flush()
+	text += rem
+	if strings.TrimSpace(text) != "" {
+		t.Fatalf("expected no leaked text, got %q", text)
+	}
+	if len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("expected 1 get_weather call, got %+v", calls)
+	}
+	var args struct {
+		City string `json:"city"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatalf("arguments not valid json: %v (%s)", err, string(calls[0].Arguments))
+	}
+	if args.City != "上海" || args.Path != "C:\\ temp" {
+		t.Fatalf("unexpected args: %+v", args)
+	}
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
