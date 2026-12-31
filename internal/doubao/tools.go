@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	ToolCallOpenTag  = "<doubao_tool_call>"
-	ToolCallCloseTag = "</doubao_tool_call>"
+	ToolCallOpenTag         = "<doubao_tool_call>"
+	ToolCallCloseTag        = "</doubao_tool_call>"
+	MalformedToolCallNotice = "[工具调用解析失败：模型输出的工具调用参数格式异常，请重试]"
 )
 
 // ToolDef 统一工具定义（兼容 OpenAI Chat / OpenAI Responses / Anthropic / MCP 工具）。
@@ -158,7 +159,7 @@ func BuildToolPrompt(tools []ToolDef, toolChoice string) string {
 	b.WriteString(ToolCallOpenTag + "\n")
 	b.WriteString(`{"name": "工具名", "arguments": {"参数名": "参数值"}}` + "\n")
 	b.WriteString(ToolCallCloseTag + "\n")
-	b.WriteString("4. arguments 必须是合法 JSON 对象（字符串内反斜杠如 \\\\s、\\\\d、\\\\n 请双写转义），工具名必须与 <available_tools> 完全一致（保留所有下划线如 __），不要在标签外重复输出 JSON；若不需要调用工具，请直接用纯文本回答，不要输出 " + ToolCallOpenTag + " 标签。\n")
+	b.WriteString("4. arguments 必须是合法 JSON 对象（字符串内双引号请转义为 \\\"，反斜杠如 \\\\s、\\\\d、\\\\n 请双写转义），工具名必须与 <available_tools> 完全一致（保留所有下划线如 __），不要在标签外重复输出 JSON；若不需要调用工具，请直接用纯文本回答，不要输出 " + ToolCallOpenTag + " 标签。\n")
 
 	if toolChoice == "required" {
 		b.WriteString("5. 【强制要求】本轮必须至少调用一个 <available_tools> 中的工具。\n")
@@ -187,7 +188,16 @@ type ToolStreamFilter struct {
 	inTag    bool
 	pending  string
 	calls    []ParsedToolCall
+	dropped  []string
 	seq      int
+}
+
+// Dropped 返回本轮流中被识别为 <doubao_tool_call> 但修复后仍无法解析的原始载荷副本。
+func (f *ToolStreamFilter) Dropped() []string {
+	if len(f.dropped) == 0 {
+		return nil
+	}
+	return append([]string(nil), f.dropped...)
 }
 
 // NewToolStreamFilter 构造流式工具调用过滤器。
@@ -249,10 +259,10 @@ func (f *ToolStreamFilter) Feed(chunk string) string {
 		if len(parsed) > 0 {
 			f.calls = append(f.calls, parsed...)
 		} else {
-			// 解析失败则原样退回文本，避免丢信息
-			out.WriteString(ToolCallOpenTag)
-			out.WriteString(rawBody)
-			out.WriteString(ToolCallCloseTag)
+			// 解析仍失败时不再把 <doubao_tool_call> 原文泄漏进正文，记录供上层日志与安全提示处理
+			if trimmed := strings.TrimSpace(rawBody); trimmed != "" {
+				f.dropped = append(f.dropped, trimmed)
+			}
 		}
 	}
 	return out.String()
@@ -264,8 +274,10 @@ func (f *ToolStreamFilter) Flush() (string, []ParsedToolCall) {
 	if f.inTag {
 		if parsed := f.parsePayload(f.pending); len(parsed) > 0 {
 			f.calls = append(f.calls, parsed...)
-		} else {
-			rem = ToolCallOpenTag + f.pending
+		} else if parsed := f.parseTruncatedPayload(f.pending); len(parsed) > 0 {
+			f.calls = append(f.calls, parsed...)
+		} else if trimmed := strings.TrimSpace(f.pending); trimmed != "" {
+			f.dropped = append(f.dropped, trimmed)
 		}
 	} else {
 		rem = f.pending
@@ -275,12 +287,18 @@ func (f *ToolStreamFilter) Flush() (string, []ParsedToolCall) {
 	return rem, f.calls
 }
 
-// ExtractToolCalls 非流式一次性提取普通文本与工具调用列表。
-func ExtractToolCalls(full string, tools []ToolDef, idPrefix string) (string, []ParsedToolCall) {
+// ExtractToolCallsDetailed 非流式一次性提取普通文本、工具调用列表及解析失败被丢弃的载荷。
+func ExtractToolCallsDetailed(full string, tools []ToolDef, idPrefix string) (string, []ParsedToolCall, []string) {
 	f := NewToolStreamFilter(tools, idPrefix)
 	s1 := f.Feed(full)
 	s2, calls := f.Flush()
-	return strings.TrimSpace(s1 + s2), calls
+	return strings.TrimSpace(s1 + s2), calls, f.Dropped()
+}
+
+// ExtractToolCalls 非流式一次性提取普通文本与工具调用列表。
+func ExtractToolCalls(full string, tools []ToolDef, idPrefix string) (string, []ParsedToolCall) {
+	text, calls, _ := ExtractToolCallsDetailed(full, tools, idPrefix)
+	return text, calls
 }
 
 func partialPrefixLen(s, tag string) int {
@@ -296,17 +314,39 @@ func partialPrefixLen(s, tag string) int {
 	return 0
 }
 
-func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
+func stripCodeFence(raw string) string {
 	s := strings.TrimSpace(raw)
-	// 容错：剥离可能误带的 ```json ... ```
 	if strings.HasPrefix(s, "```") {
 		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
 			s = s[nl+1:]
 		}
 		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "```"))
 	}
+	return s
+}
+
+func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
+	s := stripCodeFence(raw)
 	if s == "" {
 		return nil
+	}
+
+	// 容错：上一个调用漏写闭合标签导致标签内包含多个连续 <doubao_tool_call>
+	if strings.Contains(s, ToolCallOpenTag) {
+		parts := strings.Split(s, ToolCallOpenTag)
+		var combined []ParsedToolCall
+		for _, part := range parts {
+			seg := strings.TrimSpace(strings.ReplaceAll(part, ToolCallCloseTag, ""))
+			if seg == "" {
+				continue
+			}
+			if calls := f.parsePayload(seg); len(calls) > 0 {
+				combined = append(combined, calls...)
+			}
+		}
+		if len(combined) > 0 {
+			return combined
+		}
 	}
 
 	if calls := f.parseCandidate(s); len(calls) > 0 {
@@ -314,7 +354,7 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 	}
 	// 双重转义兜底：上游把整段工具 JSON 又做了一层文本转义（典型：传输层加倍反斜杠，
 	// 出现 {\"name\":... 这种包裹或外包双引号），repairToolJSON 修不回来。剥一层转义后再走修复链。
-	// 严格放在常规修复链（含 extractJSONEnvelope / balanceTrailingBraces）全部失败之后，
+	// 严格放在常规修复链（含 extractJSONEnvelope / balanceTrailingBraces / escapeInnerQuotes）全部失败之后，
 	// 避免误伤带前后杂散文字或缺失末尾括号的正常转义路径。
 	rawInner := s
 	if len(rawInner) >= 2 && rawInner[0] == '"' && rawInner[len(rawInner)-1] == '"' {
@@ -328,7 +368,61 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 	return nil
 }
 
+func (f *ToolStreamFilter) parseTruncatedPayload(raw string) []ParsedToolCall {
+	s := stripCodeFence(raw)
+	if s == "" {
+		return nil
+	}
+	variants := []string{s, repairToolJSON(s), escapeInnerQuotes(s)}
+	if strings.ContainsRune(s, '\\') {
+		rawInner := s
+		if len(rawInner) >= 2 && rawInner[0] == '"' {
+			rawInner = rawInner[1:]
+			if strings.HasSuffix(rawInner, `"`) {
+				rawInner = rawInner[:len(rawInner)-1]
+			}
+		}
+		if stripped := unescapeLayer(rawInner); stripped != s {
+			variants = append(variants, stripped)
+		}
+	}
+	seen := make(map[string]bool, len(variants))
+	for _, v := range variants {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		comp := completeTruncatedJSON(v)
+		if comp == "" {
+			continue
+		}
+		if calls := f.parseCandidate(comp); len(calls) > 0 {
+			return calls
+		}
+	}
+	return nil
+}
+
 func (f *ToolStreamFilter) parseCandidate(s string) []ParsedToolCall {
+	if calls := f.parseSingleVariant(s); len(calls) > 0 {
+		return calls
+	}
+	if escaped := escapeInnerQuotes(s); escaped != s {
+		if calls := f.parseSingleVariant(escaped); len(calls) > 0 {
+			return calls
+		}
+	}
+	if sub := extractJSONEnvelope(s); sub != "" && sub != s {
+		if escaped := escapeInnerQuotes(sub); escaped != sub {
+			if calls := f.parseSingleVariant(escaped); len(calls) > 0 {
+				return calls
+			}
+		}
+	}
+	return nil
+}
+
+func (f *ToolStreamFilter) parseSingleVariant(s string) []ParsedToolCall {
 	if calls := f.parseCallJSON(s); len(calls) > 0 {
 		return calls
 	}
@@ -337,20 +431,43 @@ func (f *ToolStreamFilter) parseCandidate(s string) []ParsedToolCall {
 	if calls := f.parseCallJSON(repaired); len(calls) > 0 {
 		return calls
 	}
-	// 容错截取：剥离标签内偶发的前后杂散文字，并尝试补全缺失的末尾闭合花括号
-	if sub := extractJSONEnvelope(repaired); sub != "" && sub != repaired {
+	// 容错剥离：移除对象末尾或中间没有值的悬空键（如 , "能力"} 或 , "x": }）
+	base := stripDanglingKeys(repaired)
+	if base != repaired {
+		if calls := f.parseCallJSON(base); len(calls) > 0 {
+			return calls
+		}
+	}
+	// 容错截取：剥离标签内偶发的前后杂散文字，并尝试补全缺失的末尾闭合括号
+	if sub := extractJSONEnvelope(base); sub != "" && sub != base {
 		if calls := f.parseCallJSON(sub); len(calls) > 0 {
 			return calls
+		}
+		if sub2 := stripDanglingKeys(sub); sub2 != sub {
+			if calls := f.parseCallJSON(sub2); len(calls) > 0 {
+				return calls
+			}
+			sub = sub2
 		}
 		if balanced := balanceTrailingBraces(sub); balanced != sub {
 			if calls := f.parseCallJSON(balanced); len(calls) > 0 {
 				return calls
 			}
+			if bal2 := stripDanglingKeys(balanced); bal2 != balanced {
+				if calls := f.parseCallJSON(bal2); len(calls) > 0 {
+					return calls
+				}
+			}
 		}
 	}
-	if balanced := balanceTrailingBraces(repaired); balanced != repaired {
+	if balanced := balanceTrailingBraces(base); balanced != base {
 		if calls := f.parseCallJSON(balanced); len(calls) > 0 {
 			return calls
+		}
+		if bal2 := stripDanglingKeys(balanced); bal2 != balanced {
+			if calls := f.parseCallJSON(bal2); len(calls) > 0 {
+				return calls
+			}
 		}
 	}
 	return nil
@@ -532,9 +649,339 @@ func extractJSONEnvelope(s string) string {
 	return strings.TrimSpace(s[start : end+1])
 }
 
-func balanceTrailingBraces(s string) string {
+func isJSONWS(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func nextNonWS(s string, i int) int {
+	for i < len(s) && isJSONWS(s[i]) {
+		i++
+	}
+	return i
+}
+
+// scanJSONString 从开引号 s[start]=='"' 扫描到对应的闭合引号，返回闭合引号后的索引与是否成功闭合。
+func scanJSONString(s string, start int) (int, bool) {
+	if start >= len(s) || s[start] != '"' {
+		return start, false
+	}
+	esc := false
+	for i := start + 1; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if c == '\\' {
+			esc = true
+			continue
+		}
+		if c == '"' {
+			return i + 1, true
+		}
+	}
+	return len(s), false
+}
+
+// escapeInnerQuotes 结合 JSON 容器栈上下文，把字符串值内部未转义的英文双引号转义为 \"。
+func escapeInnerQuotes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	var stack []byte
+	inStr := false
+	esc := false
+	expectKey := false
+	curIsKey := false
+	changed := false
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !inStr {
+			b.WriteByte(ch)
+			switch ch {
+			case '{':
+				stack = append(stack, '{')
+				expectKey = true
+			case '[':
+				stack = append(stack, '[')
+				expectKey = false
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				expectKey = false
+			case ':':
+				expectKey = false
+			case ',':
+				if len(stack) > 0 && stack[len(stack)-1] == '{' {
+					expectKey = true
+				} else {
+					expectKey = false
+				}
+			case '"':
+				inStr = true
+				esc = false
+				curIsKey = expectKey
+			}
+			continue
+		}
+
+		if esc {
+			b.WriteByte(ch)
+			esc = false
+			continue
+		}
+		if ch == '\\' {
+			b.WriteByte(ch)
+			esc = true
+			continue
+		}
+		if ch != '"' {
+			b.WriteByte(ch)
+			continue
+		}
+
+		top := byte(0)
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		isClose := false
+		j := nextNonWS(s, i+1)
+		if j >= len(s) {
+			isClose = true
+		} else {
+			next := s[j]
+			switch next {
+			case ':':
+				isClose = curIsKey || top == 0
+			case ',':
+				k := nextNonWS(s, j+1)
+				switch top {
+				case '{':
+					if k >= len(s) || s[k] == '}' {
+						isClose = true
+					} else if s[k] == '"' {
+						end, closed := scanJSONString(s, k)
+						if !closed {
+							isClose = true
+						} else {
+							m := nextNonWS(s, end)
+							if m < len(s) && (s[m] == ':' || s[m] == '}') {
+								isClose = true
+							}
+						}
+					}
+				case '[':
+					if k >= len(s) {
+						isClose = true
+					} else {
+						c := s[k]
+						if c == '"' || c == '{' || c == '[' || c == '-' || (c >= '0' && c <= '9') || c == 't' || c == 'f' || c == 'n' || c == ']' {
+							isClose = true
+						}
+					}
+				case 0:
+					isClose = true
+				}
+			case '}':
+				if top == '{' || top == 0 {
+					k := nextNonWS(s, j+1)
+					if k >= len(s) || s[k] == ',' || s[k] == '}' || s[k] == ']' || s[k] == '{' {
+						isClose = true
+					}
+				}
+			case ']':
+				if top == '[' || top == 0 {
+					k := nextNonWS(s, j+1)
+					if k >= len(s) || s[k] == ',' || s[k] == '}' || s[k] == ']' || s[k] == '{' {
+						isClose = true
+					}
+				}
+			}
+		}
+
+		if isClose {
+			b.WriteByte('"')
+			inStr = false
+			curIsKey = false
+		} else {
+			b.WriteString(`\"`)
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+// stripDanglingKeys 移除 JSON 对象中无值的悬空键（如 , "能力"}、{"能力"}、, "x": }），
+// 绝不修改字符串字面量内部或数组 [...] 元素。
+func stripDanglingKeys(s string) string {
+	type frame struct {
+		kind       byte
+		expectKey  bool
+		wroteEntry bool
+		sawComma   bool
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	var stack []frame
+	changed := false
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if len(stack) == 0 || stack[len(stack)-1].kind != '{' {
+			if ch == '"' {
+				end, _ := scanJSONString(s, i)
+				b.WriteString(s[i:end])
+				i = end - 1
+				continue
+			}
+			b.WriteByte(ch)
+			switch ch {
+			case '{':
+				stack = append(stack, frame{kind: '{', expectKey: true})
+			case '[':
+				stack = append(stack, frame{kind: '['})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+			continue
+		}
+
+		top := &stack[len(stack)-1]
+		if top.expectKey {
+			if isJSONWS(ch) {
+				b.WriteByte(ch)
+				continue
+			}
+			if ch == ',' {
+				changed = true
+				top.sawComma = top.wroteEntry
+				continue
+			}
+			if ch == '}' {
+				if top.sawComma {
+					changed = true
+					top.sawComma = false
+				}
+				b.WriteByte('}')
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if ch == '"' {
+				end, closed := scanJSONString(s, i)
+				if !closed {
+					if top.sawComma {
+						b.WriteByte(',')
+						top.sawComma = false
+					}
+					b.WriteString(s[i:end])
+					i = end - 1
+					continue
+				}
+				j := nextNonWS(s, end)
+				if j < len(s) && s[j] == ':' {
+					k := nextNonWS(s, j+1)
+					if k >= len(s) || s[k] == '}' || s[k] == ',' {
+						// 键后带冒号但缺少值（如 , "b": } 或 , "b": ,）
+						changed = true
+						if k < len(s) && s[k] == ',' {
+							top.sawComma = top.wroteEntry
+							i = k
+						} else {
+							i = k - 1
+						}
+						continue
+					}
+					if top.sawComma {
+						b.WriteByte(',')
+						top.sawComma = false
+					}
+					b.WriteString(s[i : j+1])
+					top.wroteEntry = true
+					top.expectKey = false
+					i = j
+					continue
+				}
+				if j >= len(s) || s[j] == ',' || s[j] == '}' {
+					// 悬空键：只有字符串没有冒号和值（如 , "能力"}）
+					changed = true
+					if j < len(s) && s[j] == ',' {
+						top.sawComma = top.wroteEntry
+						i = j
+					} else {
+						i = j - 1
+					}
+					continue
+				}
+				if top.sawComma {
+					b.WriteByte(',')
+					top.sawComma = false
+				}
+				b.WriteString(s[i:end])
+				top.wroteEntry = true
+				top.expectKey = false
+				i = end - 1
+				continue
+			}
+			if top.sawComma {
+				b.WriteByte(',')
+				top.sawComma = false
+			}
+			b.WriteByte(ch)
+			top.expectKey = false
+			continue
+		}
+
+		// 对象值位置
+		if ch == '"' {
+			end, _ := scanJSONString(s, i)
+			b.WriteString(s[i:end])
+			i = end - 1
+			continue
+		}
+		switch ch {
+		case '{':
+			b.WriteByte('{')
+			stack = append(stack, frame{kind: '{', expectKey: true})
+		case '[':
+			b.WriteByte('[')
+			stack = append(stack, frame{kind: '['})
+		case ',':
+			top.sawComma = top.wroteEntry
+			top.expectKey = true
+		case '}':
+			if top.sawComma {
+				changed = true
+				top.sawComma = false
+			}
+			b.WriteByte('}')
+			stack = stack[:len(stack)-1]
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+// completeTruncatedJSON 补全流式截断导致的未闭合字符串、数组、对象与尾逗号/悬空键。
+func completeTruncatedJSON(s string) string {
+	s = strings.TrimSpace(s)
+	start := strings.IndexAny(s, "{[")
+	if start < 0 {
+		return ""
+	}
+	s = s[start:]
+
 	inStr, esc := false, false
-	depth := 0
+	var stack []byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if inStr {
@@ -551,13 +998,80 @@ func balanceTrailingBraces(s string) string {
 		case '"':
 			inStr = true
 		case '{':
-			depth++
-		case '}':
-			depth--
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) > 0 && stack[len(stack)-1] == c {
+				stack = stack[:len(stack)-1]
+			}
 		}
 	}
-	if !inStr && depth > 0 && depth <= 3 {
-		return s + strings.Repeat("}", depth)
+	if !inStr && len(stack) == 0 {
+		return s
+	}
+	if len(stack) > 16 {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s) + len(stack) + 2)
+	if inStr {
+		if esc && len(s) > 0 {
+			s = s[:len(s)-1]
+		}
+		b.WriteString(s)
+		b.WriteByte('"')
+	} else {
+		trimmed := strings.TrimRight(s, " \t\r\n")
+		for strings.HasSuffix(trimmed, ",") {
+			trimmed = strings.TrimRight(trimmed[:len(trimmed)-1], " \t\r\n")
+		}
+		b.WriteString(trimmed)
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		b.WriteByte(stack[i])
+	}
+	return repairToolJSON(stripDanglingKeys(b.String()))
+}
+
+func balanceTrailingBraces(s string) string {
+	inStr, esc := false, false
+	var stack []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != c {
+				return s
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if !inStr && len(stack) > 0 && len(stack) <= 4 {
+		var b strings.Builder
+		b.Grow(len(s) + len(stack))
+		b.WriteString(s)
+		for i := len(stack) - 1; i >= 0; i-- {
+			b.WriteByte(stack[i])
+		}
+		return b.String()
 	}
 	return s
 }
@@ -620,12 +1134,20 @@ func normalizeJSONArgs(raw json.RawMessage) json.RawMessage {
 			return json.RawMessage(`{}`)
 		}
 		var obj map[string]any
-		if json.Unmarshal([]byte(str), &obj) == nil || json.Unmarshal([]byte(repairToolJSON(str)), &obj) == nil {
-			if obj == nil {
-				return json.RawMessage(`{}`)
+		candidates := []string{
+			str,
+			repairToolJSON(str),
+			stripDanglingKeys(repairToolJSON(str)),
+			stripDanglingKeys(repairToolJSON(escapeInnerQuotes(str))),
+		}
+		for _, cand := range candidates {
+			if json.Unmarshal([]byte(cand), &obj) == nil {
+				if obj == nil {
+					return json.RawMessage(`{}`)
+				}
+				b, _ := json.Marshal(obj)
+				return b
 			}
-			b, _ := json.Marshal(obj)
-			return b
 		}
 	}
 	var obj map[string]any

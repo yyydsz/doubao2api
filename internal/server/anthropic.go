@@ -446,8 +446,10 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 finish:
 	var rawToolCalls []doubao.ParsedToolCall
 	var toolCalls []doubao.ParsedToolCall
+	var droppedCalls []string
 	if toolFilter != nil && !hitMaxTokens {
 		rem, calls := toolFilter.Flush()
+		droppedCalls = toolFilter.Dropped()
 		if rem != "" {
 			part, cut := applyBudget(rem)
 			if part != "" {
@@ -474,7 +476,28 @@ finish:
 			}
 		}
 	}
-	if !wrote && len(toolCalls) == 0 && emittedText.Len() == 0 && emittedReason.Len() == 0 && !hitMaxTokens {
+	if len(droppedCalls) > 0 {
+		logf("tool_call_parse_failed acct=%s model=%s proto=anthropic stream=true dropped=%d sample=%s", acct, opt.displayModel, len(droppedCalls), truncate(droppedCalls[0], 200))
+		if len(toolCalls) == 0 {
+			s.deleteConv(convKey)
+			if !wrote && emittedText.Len() == 0 && !hitMaxTokens {
+				part, cut := applyBudget(doubao.MalformedToolCallNotice)
+				if part != "" {
+					openBlock("text")
+					wrote = true
+					emittedText.WriteString(part)
+					writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+						"type": "content_block_delta", "index": curIdx,
+						"delta": map[string]any{"type": "text_delta", "text": part},
+					})
+				}
+				if cut {
+					hitMaxTokens = true
+				}
+			}
+		}
+	}
+	if !wrote && len(toolCalls) == 0 && emittedText.Len() == 0 && emittedReason.Len() == 0 && !hitMaxTokens && len(droppedCalls) == 0 {
 		openBlock("text")
 		writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
 			"type": "content_block_delta", "index": curIdx,
@@ -589,8 +612,18 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 
 	text := rawText
 	var rawCalls []doubao.ParsedToolCall
+	var droppedCalls []string
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
-		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "toolu_")
+		text, rawCalls, droppedCalls = doubao.ExtractToolCallsDetailed(text, opt.tools, "toolu_")
+	}
+	if len(droppedCalls) > 0 {
+		logf("tool_call_parse_failed acct=%s model=%s proto=anthropic stream=false dropped=%d sample=%s", acct, opt.displayModel, len(droppedCalls), truncate(droppedCalls[0], 200))
+		if len(rawCalls) == 0 {
+			s.deleteConv(convKey)
+			if text == "" {
+				text = doubao.MalformedToolCallNotice
+			}
+		}
 	}
 	extractedText := text
 	reasoning := rawReason

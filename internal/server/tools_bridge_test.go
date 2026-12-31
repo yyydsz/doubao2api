@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"doubao2api/internal/config"
+	"doubao2api/internal/doubao"
 )
 
 func newMockToolServer(t *testing.T, mockReply string) *Server {
@@ -229,5 +230,104 @@ func TestToolBridgeDefaultAgentBridgeOpenAIStream(t *testing.T) {
 	}
 	if strings.Contains(resp, `<doubao_tool_call>`) {
 		t.Fatalf("leaked raw tag: %s", resp)
+	}
+}
+
+func TestToolBridgeIssue16RepairsAndSuppressesUnrecoverable(t *testing.T) {
+	samples := []struct {
+		name     string
+		mockOut  string
+		wantTool string
+	}{
+		{
+			name:     "truncated",
+			mockOut:  "<doubao_tool_call>\n{\"name\":\"web_search\",\"arguments\":{\"queries\":[\"q1\",\"q2",
+			wantTool: "web_search",
+		},
+		{
+			name:     "inner_quotes",
+			mockOut:  `<doubao_tool_call>{"name":"bash","arguments":{"command":"for d in a b; do echo "===== $d ====="; done","sandbox_permissions":"danger-full-access"}}</doubao_tool_call>`,
+			wantTool: "bash",
+		},
+		{
+			name:     "dangling_key",
+			mockOut:  `<doubao_tool_call>{"name":"bash","arguments":{"description":"run","command":"echo ok","能力"}}</doubao_tool_call>`,
+			wantTool: "bash",
+		},
+	}
+
+	toolsOA := `[{"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}},{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]`
+	toolsAN := `[{"name":"web_search","input_schema":{"type":"object"}},{"name":"bash","input_schema":{"type":"object"}}]`
+	toolsRS := `[{"type":"function","name":"web_search","parameters":{"type":"object"}},{"type":"function","name":"bash","parameters":{"type":"object"}}]`
+
+	for _, sc := range samples {
+		srv := newMockToolServer(t, sc.mockOut)
+		for _, stream := range []bool{true, false} {
+			st := "true"
+			if !stream {
+				st = "false"
+			}
+			// OpenAI
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":`+st+`,"messages":[{"role":"user","content":"go"}],"tools":`+toolsOA+`}`))
+			req.Header.Set("Authorization", "Bearer tok-test")
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+			if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `<doubao_tool_call>`) || !strings.Contains(w.Body.String(), sc.wantTool) || !strings.Contains(w.Body.String(), `"tool_calls"`) {
+				t.Fatalf("openai %s stream=%v failed: code=%d body=%s", sc.name, stream, w.Code, w.Body.String())
+			}
+
+			// Anthropic
+			req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"minimax-m4","max_tokens":1024,"stream":`+st+`,"messages":[{"role":"user","content":"go"}],"tools":`+toolsAN+`}`))
+			req2.Header.Set("x-api-key", "tok-test")
+			w2 := httptest.NewRecorder()
+			srv.ServeHTTP(w2, req2)
+			if w2.Code != http.StatusOK || strings.Contains(w2.Body.String(), `<doubao_tool_call>`) || !strings.Contains(w2.Body.String(), sc.wantTool) || !strings.Contains(w2.Body.String(), `"tool_use"`) {
+				t.Fatalf("anthropic %s stream=%v failed: code=%d body=%s", sc.name, stream, w2.Code, w2.Body.String())
+			}
+
+			// Responses
+			req3 := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"minimax-m4","stream":`+st+`,"input":"go","tools":`+toolsRS+`}`))
+			req3.Header.Set("Authorization", "Bearer tok-test")
+			w3 := httptest.NewRecorder()
+			srv.ServeHTTP(w3, req3)
+			if w3.Code != http.StatusOK || strings.Contains(w3.Body.String(), `<doubao_tool_call>`) || !strings.Contains(w3.Body.String(), sc.wantTool) || !strings.Contains(w3.Body.String(), `"function_call"`) {
+				t.Fatalf("responses %s stream=%v failed: code=%d body=%s", sc.name, stream, w3.Code, w3.Body.String())
+			}
+		}
+	}
+
+	// 彻底不可修复的载荷：绝不泄漏 <doubao_tool_call>，并返回 MalformedToolCallNotice
+	srvBad := newMockToolServer(t, `<doubao_tool_call>not valid json garbage</doubao_tool_call>`)
+	for _, stream := range []bool{true, false} {
+		st := "true"
+		if !stream {
+			st = "false"
+		}
+		for _, tc := range []struct {
+			name string
+			path string
+			hdr  string
+			val  string
+			body string
+		}{
+			{"openai", "/v1/chat/completions", "Authorization", "Bearer tok-test", `{"model":"minimax-m4","stream":` + st + `,"messages":[{"role":"user","content":"go"}],"tools":` + toolsOA + `}`},
+			{"anthropic", "/v1/messages", "x-api-key", "tok-test", `{"model":"minimax-m4","max_tokens":1024,"stream":` + st + `,"messages":[{"role":"user","content":"go"}],"tools":` + toolsAN + `}`},
+			{"responses", "/v1/responses", "Authorization", "Bearer tok-test", `{"model":"minimax-m4","stream":` + st + `,"input":"go","tools":` + toolsRS + `}`},
+		} {
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewBufferString(tc.body))
+			req.Header.Set(tc.hdr, tc.val)
+			w := httptest.NewRecorder()
+			srvBad.ServeHTTP(w, req)
+			body := w.Body.String()
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s bad stream=%v status=%d body=%s", tc.name, stream, w.Code, body)
+			}
+			if strings.Contains(body, `<doubao_tool_call>`) || strings.Contains(body, `not valid json garbage`) {
+				t.Fatalf("%s bad stream=%v leaked raw xml: %s", tc.name, stream, body)
+			}
+			if !strings.Contains(body, doubao.MalformedToolCallNotice) {
+				t.Fatalf("%s bad stream=%v missing notice: %s", tc.name, stream, body)
+			}
+		}
 	}
 }

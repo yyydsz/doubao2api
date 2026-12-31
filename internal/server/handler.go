@@ -1080,8 +1080,10 @@ streamDone:
 	closeThink()
 	var rawToolCalls []doubao.ParsedToolCall
 	var toolCalls []doubao.ParsedToolCall
+	var droppedCalls []string
 	if toolFilter != nil && !hitMaxTokens {
 		rem, calls := toolFilter.Flush()
+		droppedCalls = toolFilter.Dropped()
 		if rem != "" {
 			part, cut := applyBudget(rem)
 			if part != "" {
@@ -1104,8 +1106,26 @@ streamDone:
 			}
 		}
 	}
+	if len(droppedCalls) > 0 {
+		logf("tool_call_parse_failed acct=%s model=%s proto=openai stream=true dropped=%d sample=%s", acct, opt.displayModel, len(droppedCalls), truncate(droppedCalls[0], 200))
+	}
 	fullText := emittedText.String()
 	reasonStr := emittedReason.String()
+	if len(droppedCalls) > 0 && len(toolCalls) == 0 {
+		s.deleteConv(convKey)
+		if !wrote && fullText == "" && !hitMaxTokens {
+			part, cut := applyBudget(doubao.MalformedToolCallNotice)
+			if part != "" {
+				wrote = true
+				emittedText.WriteString(part)
+				fullText = emittedText.String()
+				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": part}, nil, nil)
+			}
+			if cut {
+				hitMaxTokens = true
+			}
+		}
+	}
 	if len(toolCalls) > 0 {
 		for idx, tc := range toolCalls {
 			writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{
@@ -1120,7 +1140,7 @@ streamDone:
 				}},
 			}, nil, nil)
 		}
-	} else if !wrote && fullText == "" && reasonStr == "" && !hitMaxTokens {
+	} else if !wrote && fullText == "" && reasonStr == "" && !hitMaxTokens && len(droppedCalls) == 0 {
 		writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "(空响应)"}, nil, nil)
 	}
 	if hitMaxTokens {
@@ -1210,8 +1230,18 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	}
 	text := rawText
 	var rawCalls []doubao.ParsedToolCall
+	var droppedCalls []string
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
-		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
+		text, rawCalls, droppedCalls = doubao.ExtractToolCallsDetailed(text, opt.tools, "call_")
+	}
+	if len(droppedCalls) > 0 {
+		logf("tool_call_parse_failed acct=%s model=%s proto=openai stream=false dropped=%d sample=%s", acct, opt.displayModel, len(droppedCalls), truncate(droppedCalls[0], 200))
+		if len(rawCalls) == 0 {
+			s.deleteConv(convKey)
+			if text == "" {
+				text = doubao.MalformedToolCallNotice
+			}
+		}
 	}
 	extractedText := text
 	reasoning := rawReason

@@ -636,8 +636,10 @@ loop:
 
 	var rawToolCalls []doubao.ParsedToolCall
 	var toolCalls []doubao.ParsedToolCall
+	var droppedCalls []string
 	if toolFilter != nil && !hitMaxTokens {
 		rem, calls := toolFilter.Flush()
+		droppedCalls = toolFilter.Dropped()
 		if rem != "" {
 			part, cut := applyBudget(rem)
 			if part != "" {
@@ -665,6 +667,31 @@ loop:
 			toolCalls, usedRunes, tcCut = filterToolCallsByBudget(calls, maxRunes, usedRunes)
 			if tcCut {
 				hitMaxTokens = true
+			}
+		}
+	}
+	if len(droppedCalls) > 0 {
+		logf("tool_call_parse_failed acct=%s model=%s proto=responses stream=true dropped=%d sample=%s", acct, opt.displayModel, len(droppedCalls), truncate(droppedCalls[0], 200))
+		if len(toolCalls) == 0 {
+			s.deleteConv(convKey)
+			if !wrote && emittedText.Len() == 0 && !hitMaxTokens {
+				part, cut := applyBudget(doubao.MalformedToolCallNotice)
+				if part != "" {
+					openMsg()
+					wrote = true
+					emittedText.WriteString(part)
+					writeResponsesEvent(w, fl, "response.output_text.delta", map[string]any{
+						"type":            "response.output_text.delta",
+						"sequence_number": nextSeq(),
+						"item_id":         msgID,
+						"output_index":    msgOutIdx,
+						"content_index":   0,
+						"delta":           part,
+					})
+				}
+				if cut {
+					hitMaxTokens = true
+				}
 			}
 		}
 	}
@@ -852,8 +879,18 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	}
 	text := rawText
 	var rawCalls []doubao.ParsedToolCall
+	var droppedCalls []string
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
-		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
+		text, rawCalls, droppedCalls = doubao.ExtractToolCallsDetailed(text, opt.tools, "call_")
+	}
+	if len(droppedCalls) > 0 {
+		logf("tool_call_parse_failed acct=%s model=%s proto=responses stream=false dropped=%d sample=%s", acct, opt.displayModel, len(droppedCalls), truncate(droppedCalls[0], 200))
+		if len(rawCalls) == 0 {
+			s.deleteConv(convKey)
+			if text == "" {
+				text = doubao.MalformedToolCallNotice
+			}
+		}
 	}
 	extractedText := text
 	reasoning := rawReason
