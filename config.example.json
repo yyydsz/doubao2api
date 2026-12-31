@@ -52,29 +52,55 @@
   "default_model": "deepseek-v4-flash",
   "models": [
     "auto",
+    "auto-tier-fast",
+    "auto-tier-balance",
+    "auto-tier-ultra",
+    "doubao-2.2-turbo",
+    "deepseek-v4-flash",
     "doubao-2.1-lite",
     "doubao-2.1-pro",
-    "deepseek-v4-flash",
-    "deepseek-v4-pro",
-    "kimi-k3",
-    "kimi-k3.1-pro",
+    "kimi-k3.2-flash",
     "kimi-k3.1-pro-fast",
+    "kimi-k3.1-pro",
+    "qwen-4-max",
+    "glm-5.4",
+    "deepseek-v4-pro",
     "glm-5.3",
-    "glm-5.3-flash"
+    "glm-5.3-flash",
+    "qwen-3.8-max",
+    "qwen-3.8-flash",
+    "minimax-m4",
+    "minimax-m4-fast",
+    "mimo-v2.6-pro",
+    "mimo-v2.6-flash",
+    "step-5"
   ],
   "model_aliases": {
     "doubao": "person-deepseek-v4-1-flash-261017",
     "deepseek": "person-deepseek-v4-1-flash-261017",
-    "auto": "9",
-    "doubao-2.1-lite": "seed-lite-7b",
-    "doubao-2.1-pro": "5",
+    "auto": "auto_tier_auto",
+    "auto-tier-fast": "auto_tier_fast",
+    "auto-tier-balance": "auto_tier_balance",
+    "auto-tier-ultra": "auto_tier_ultra",
+    "doubao-2.2-turbo": "seed-2-2-preview",
     "deepseek-v4-flash": "person-deepseek-v4-1-flash-261017",
-    "deepseek-v4-pro": "person-deepseek-v4-pro-ga-260813",
-    "kimi-k3": "person-kimi-k3-261111",
-    "kimi-k3.1-pro": "person-kimi-k3-1-pro-261111",
+    "doubao-2.1-lite": "seed-lite-7b",
+    "doubao-2.1-pro": "seed-pro-60b",
+    "kimi-k3.2-flash": "person-kimi-k3-2-flash",
     "kimi-k3.1-pro-fast": "person-kimi-k3-1-pro-highspeed-261111",
+    "kimi-k3.1-pro": "person-kimi-k3-1-pro-261111",
+    "qwen-4-max": "person-qwen4-max",
+    "glm-5.4": "person-glm-5-4",
+    "deepseek-v4-pro": "person-deepseek-v4-pro-ga-260813",
     "glm-5.3": "person-glm-5-3-261111",
-    "glm-5.3-flash": "person-glm-5-3-flash-261111"
+    "glm-5.3-flash": "person-glm-5-3-flash-261111",
+    "qwen-3.8-max": "person-qwen3-8-max",
+    "qwen-3.8-flash": "person-qwen3-8-flash",
+    "minimax-m4": "person-minimax-m4",
+    "minimax-m4-fast": "person-minimax-m4-highspeed",
+    "mimo-v2.6-pro": "person-mimo-v2-6-pro",
+    "mimo-v2.6-flash": "person-mimo-v2-6-flash",
+    "step-5": "person-step-5"
   },
   "work_mode": {
     "enabled": true,
@@ -102,73 +128,210 @@
   "model_params": {
     "auto": {
       "display": "自动",
-      "item_id": "9",
-      "ratio": "免费",
+      "item_id": "10002",
+      "ratio": "",
       "memory_profile": "256k",
-      "total_window_size": "256000"
+      "total_window_size": "256000",
+      "reasoning_levels": ["自动", "低", "中", "高"],
+      "default_effort": "自动"
     },
-    "doubao-2.1-lite": {
-      "display": "豆包 2.1 Lite",
+    "auto-tier-fast": {
+      "display": "较快",
+      "item_id": "10002",
+      "ratio": "0.01x",
+      "memory_profile": "256k",
+      "total_window_size": "256000",
+      "reasoning_levels": [],
+      "default_effort": ""
+    },
+    "auto-tier-balance": {
+      "display": "均衡",
+      "item_id": "10002",
+      "ratio": "0.25x",
+      "memory_profile": "256k",
+      "total_window_size": "256000",
+      "reasoning_levels": [],
+      "default_effort": ""
+    },
+    "auto-tier-ultra": {
+      "display": "深度",
+      "item_id": "10002",
+      "ratio": "0.50x",
+      "memory_profile": "256k",
+      "total_window_size": "256000",
+      "reasoning_levels": [],
+      "default_effort": ""
+    },
+    "doubao-2.2-turbo": {
+      "display": "豆包 2.2 Turbo",
       "item_id": "10001",
-      "ratio": "限时 0.01x",
+      "ratio": "0.05x · 限时优惠",
       "memory_profile": "256k",
-      "total_window_size": "256000"
-    },
-    "doubao-2.1-pro": {
-      "display": "豆包 2.1 Pro",
-      "item_id": "5",
-      "ratio": "0.65x",
-      "memory_profile": "256k",
-      "total_window_size": "256000"
+      "total_window_size": "256000",
+      "reasoning_levels": ["低", "中", "高"],
+      "default_effort": "高"
     },
     "deepseek-v4-flash": {
       "display": "DeepSeek V4.1 Flash",
       "item_id": "10001",
-      "ratio": "限时 0.01x",
+      "ratio": "0.01x · 1214 更新",
       "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
     },
-    "deepseek-v4-pro": {
-      "display": "DeepSeek V4 Pro",
+    "doubao-2.1-lite": {
+      "display": "豆包 2.1 Lite",
       "item_id": "10001",
-      "ratio": "0.46x",
-      "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "ratio": "0.01x · 限时优惠",
+      "memory_profile": "256k",
+      "total_window_size": "256000",
+      "reasoning_levels": ["自动", "低", "中", "高"],
+      "default_effort": "自动"
     },
-    "kimi-k3": {
-      "display": "Kimi K3",
+    "doubao-2.1-pro": {
+      "display": "豆包 2.1 Pro",
       "item_id": "10001",
-      "ratio": "1.48x",
-      "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "ratio": "即将下线",
+      "memory_profile": "256k",
+      "total_window_size": "256000",
+      "reasoning_levels": ["低", "中", "高"],
+      "default_effort": "高"
     },
-    "kimi-k3.1-pro": {
-      "display": "Kimi K3.1 Pro",
+    "kimi-k3.2-flash": {
+      "display": "Kimi K3.2 Flash",
       "item_id": "10001",
-      "ratio": "0.95x",
+      "ratio": "0.08x · 新上线",
       "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "最高"],
+      "default_effort": "高"
     },
     "kimi-k3.1-pro-fast": {
       "display": "Kimi K3.1 Pro 高速",
       "item_id": "10001",
       "ratio": "1.44x",
       "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
+    },
+    "kimi-k3.1-pro": {
+      "display": "Kimi K3.1 Pro",
+      "item_id": "10001",
+      "ratio": "0.95x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
+    },
+    "qwen-4-max": {
+      "display": "Qwen 4 Max",
+      "item_id": "10001",
+      "ratio": "0.47x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "极高"],
+      "default_effort": "高"
+    },
+    "glm-5.4": {
+      "display": "GLM 5.4",
+      "item_id": "10001",
+      "ratio": "0.80x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "最高"],
+      "default_effort": "高"
+    },
+    "deepseek-v4-pro": {
+      "display": "DeepSeek V4 Pro",
+      "item_id": "10001",
+      "ratio": "0.46x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
     },
     "glm-5.3": {
       "display": "GLM 5.3",
       "item_id": "10001",
       "ratio": "0.80x",
       "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "最高"],
+      "default_effort": "高"
     },
     "glm-5.3-flash": {
       "display": "GLM 5.3 Flash",
       "item_id": "10001",
       "ratio": "0.08x",
       "memory_profile": "300k_230",
-      "total_window_size": "300000"
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "最高"],
+      "default_effort": "高"
+    },
+    "qwen-3.8-max": {
+      "display": "Qwen 3.8 Max",
+      "item_id": "10001",
+      "ratio": "0.74x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "极高"],
+      "default_effort": "高"
+    },
+    "qwen-3.8-flash": {
+      "display": "Qwen 3.8 Flash",
+      "item_id": "10001",
+      "ratio": "0.05x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "高", "极高"],
+      "default_effort": "高"
+    },
+    "minimax-m4": {
+      "display": "MiniMax M4",
+      "item_id": "10001",
+      "ratio": "0.38x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
+    },
+    "minimax-m4-fast": {
+      "display": "MiniMax M4 高速",
+      "item_id": "10001",
+      "ratio": "0.76x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
+    },
+    "mimo-v2.6-pro": {
+      "display": "MiMo V2.6 Pro",
+      "item_id": "10001",
+      "ratio": "0.07x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高"],
+      "default_effort": "高"
+    },
+    "mimo-v2.6-flash": {
+      "display": "MiMo V2.6 Flash",
+      "item_id": "10001",
+      "ratio": "0.03x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高"],
+      "default_effort": "高"
+    },
+    "step-5": {
+      "display": "Step 5",
+      "item_id": "10001",
+      "ratio": "0.38x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000",
+      "reasoning_levels": ["低", "中", "高", "极高", "最高"],
+      "default_effort": "高"
     }
   },
   "agent_bridge": {

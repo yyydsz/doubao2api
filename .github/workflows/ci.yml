@@ -126,7 +126,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: py_compile
+      - name: py_compile & unittest
         run: |
-          python -m py_compile manager/app/core.py manager/app/main.py
-          echo "面板源码语法通过"
+          python -m py_compile manager/app/core.py manager/app/main.py manager/app/model_sync.py manager/app/proxy_util.py manager/app/qr_login.py
+          python -m unittest discover -s manager/tests -v
+          echo "面板源码语法与单元测试通过"
