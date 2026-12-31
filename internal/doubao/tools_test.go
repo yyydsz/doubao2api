@@ -152,6 +152,94 @@ func TestToolStreamFilterUnwrapsDoubleEscapedBody(t *testing.T) {
 	}
 }
 
+func TestToolStreamFilterDoubleEscapedMultilineAndQuoted(t *testing.T) {
+	tools := []ToolDef{{Name: "get_weather"}}
+
+	// 1. 双重转义多行 JSON（字符串外含 \n，字符串内含 \\n 与 \\\"）
+	raw1 := `{\n  \"name\": \"get_weather\",\n  \"arguments\": {\"city\": \"上海\", \"note\": \"line1\\nline2\", \"quote\": \"say \\\"hi\\\"\"}\n}`
+	text1, calls1 := ExtractToolCalls("<doubao_tool_call>"+raw1+"</doubao_tool_call>", tools, "call_")
+	if strings.TrimSpace(text1) != "" {
+		t.Fatalf("case1 expected no leaked text, got %q", text1)
+	}
+	if len(calls1) != 1 || calls1[0].Name != "get_weather" {
+		t.Fatalf("case1 expected 1 get_weather call, got %+v", calls1)
+	}
+	var args1 struct {
+		City  string `json:"city"`
+		Note  string `json:"note"`
+		Quote string `json:"quote"`
+	}
+	if err := json.Unmarshal(calls1[0].Arguments, &args1); err != nil {
+		t.Fatalf("case1 arguments not valid json: %v (%s)", err, string(calls1[0].Arguments))
+	}
+	if args1.City != "上海" || args1.Note != "line1\nline2" || args1.Quote != `say "hi"` {
+		t.Fatalf("case1 unexpected args: %+v", args1)
+	}
+
+	// 2. 外层双引号包裹的双重转义 JSON（带非法转义 \ 与尾随逗号）
+	raw2 := `"{\"name\":\"get_weather\",\"arguments\":{\"city\":\"北京\",\"path\":\"C:\\ temp\"},}"`
+	text2, calls2 := ExtractToolCalls("<doubao_tool_call>"+raw2+"</doubao_tool_call>", tools, "call_")
+	if strings.TrimSpace(text2) != "" {
+		t.Fatalf("case2 expected no leaked text, got %q", text2)
+	}
+	if len(calls2) != 1 || calls2[0].Name != "get_weather" {
+		t.Fatalf("case2 expected 1 get_weather call, got %+v", calls2)
+	}
+	var args2 struct {
+		City string `json:"city"`
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(calls2[0].Arguments, &args2); err != nil {
+		t.Fatalf("case2 arguments not valid json: %v (%s)", err, string(calls2[0].Arguments))
+	}
+	if args2.City != "北京" || args2.Path != "C:\\ temp" {
+		t.Fatalf("case2 unexpected args: %+v", args2)
+	}
+}
+
+func TestToolStreamFilterRegularEnvelopeAndBraceBeforeUnescape(t *testing.T) {
+	tools := []ToolDef{{Name: "read"}}
+	want := `C:\Users\test\file.txt`
+
+	// 1. 常规有效 JSON 带杂散前缀文字：应先走 extractJSONEnvelope，绝不能被 unescapeLayer 误剥 \\t / \\f
+	raw1 := `Calling tool: {"name":"read","arguments":{"path":"C:\\Users\\test\\file.txt"}}`
+	text1, calls1 := ExtractToolCalls("<doubao_tool_call>"+raw1+"</doubao_tool_call>", tools, "call_")
+	if strings.TrimSpace(text1) != "" {
+		t.Fatalf("case1 expected no leaked text, got %q", text1)
+	}
+	if len(calls1) != 1 || calls1[0].Name != "read" {
+		t.Fatalf("case1 expected 1 read call, got %+v", calls1)
+	}
+	var args1 struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(calls1[0].Arguments, &args1); err != nil {
+		t.Fatalf("case1 arguments not valid json: %v (%s)", err, string(calls1[0].Arguments))
+	}
+	if args1.Path != want {
+		t.Fatalf("case1 path corrupted: got %q, want %q", args1.Path, want)
+	}
+
+	// 2. 常规有效 JSON 缺少末尾 }：应先走 balanceTrailingBraces，绝不能被 unescapeLayer 误剥 \\t / \\f
+	raw2 := `{"name":"read","arguments":{"path":"C:\\Users\\test\\file.txt"}`
+	text2, calls2 := ExtractToolCalls("<doubao_tool_call>"+raw2+"</doubao_tool_call>", tools, "call_")
+	if strings.TrimSpace(text2) != "" {
+		t.Fatalf("case2 expected no leaked text, got %q", text2)
+	}
+	if len(calls2) != 1 || calls2[0].Name != "read" {
+		t.Fatalf("case2 expected 1 read call, got %+v", calls2)
+	}
+	var args2 struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(calls2[0].Arguments, &args2); err != nil {
+		t.Fatalf("case2 arguments not valid json: %v (%s)", err, string(calls2[0].Arguments))
+	}
+	if args2.Path != want {
+		t.Fatalf("case2 path corrupted: got %q, want %q", args2.Path, want)
+	}
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
