@@ -309,6 +309,26 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 		return nil
 	}
 
+	if calls := f.parseCandidate(s); len(calls) > 0 {
+		return calls
+	}
+	// 双重转义兜底：上游把整段工具 JSON 又做了一层文本转义（典型：传输层加倍反斜杠，
+	// 出现 {\"name\":... 这种包裹或外包双引号），repairToolJSON 修不回来。剥一层转义后再走修复链。
+	// 严格放在常规修复链（含 extractJSONEnvelope / balanceTrailingBraces）全部失败之后，
+	// 避免误伤带前后杂散文字或缺失末尾括号的正常转义路径。
+	rawInner := s
+	if len(rawInner) >= 2 && rawInner[0] == '"' && rawInner[len(rawInner)-1] == '"' {
+		rawInner = rawInner[1 : len(rawInner)-1]
+	}
+	if stripped := unescapeLayer(rawInner); stripped != s {
+		if calls := f.parseCandidate(stripped); len(calls) > 0 {
+			return calls
+		}
+	}
+	return nil
+}
+
+func (f *ToolStreamFilter) parseCandidate(s string) []ParsedToolCall {
 	if calls := f.parseCallJSON(s); len(calls) > 0 {
 		return calls
 	}
@@ -321,6 +341,11 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 	if sub := extractJSONEnvelope(repaired); sub != "" && sub != repaired {
 		if calls := f.parseCallJSON(sub); len(calls) > 0 {
 			return calls
+		}
+		if balanced := balanceTrailingBraces(sub); balanced != sub {
+			if calls := f.parseCallJSON(balanced); len(calls) > 0 {
+				return calls
+			}
 		}
 	}
 	if balanced := balanceTrailingBraces(repaired); balanced != repaired {
@@ -456,6 +481,41 @@ func repairToolJSON(s string) string {
 				b.WriteByte(ch)
 			}
 		}
+	}
+	return b.String()
+}
+
+// unescapeLayer 剥掉一层文本转义包裹（\" → "、\\ → \、\n/\r/\t → 真实空白），
+// 用于处理上游把整段工具 JSON 加倍转义的情况（如 {\"name\":...} 或 {\n  \"name\":...}）。
+// 只在常规解析链全部失败后作为最后兜底调用，避免误伤已能解析的调用。
+func unescapeLayer(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '"', '\\':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			case 'n':
+				b.WriteByte('\n')
+				i++
+				continue
+			case 'r':
+				b.WriteByte('\r')
+				i++
+				continue
+			case 't':
+				b.WriteByte('\t')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
 	}
 	return b.String()
 }
